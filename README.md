@@ -1,672 +1,166 @@
 # Rate Limiter Service
 
-A flexible, high-performance rate limiting service implemented in Go with support for multiple algorithms and distributed deployments.
+A rate limiter in Go, usable as a library, as `net/http` middleware, or through a small demo
+server. It implements fixed window, sliding window log, and token bucket algorithms in memory,
+plus a Redis limiter for sharing request counts between instances.
 
-## Features
+## Running the server
 
-- **Multiple Rate Limiting Algorithms**
-  - Fixed Window - Simple counter-based rate limiting with fixed time windows
-  - Sliding Window Log - More accurate rate limiting tracking individual request timestamps
-  - Token Bucket - Smooth rate limiting with burst traffic support
-
-- **Distributed Rate Limiting**
-  - Redis-based distributed implementation for multi-instance deployments
-  - Atomic operations using Lua scripts
-
-- **Flexible Key Extraction**
-  - IP-based rate limiting
-  - API key-based rate limiting
-  - Custom attribute support (user ID, path, composite keys)
-
-- **HTTP Middleware**
-  - Easy integration into existing web services
-  - Standard HTTP rate limit headers (X-RateLimit-*)
-  - Configurable error responses
-
-- **Thread-Safe**
-  - Concurrent request handling using Go sync primitives
-  - Race detector checks in the test suite
-
-- **Comprehensive Testing**
-  - Package and whole-repository coverage reported in [local verification](#local-verification)
-  - Concurrent test scenarios
-  - Integration tests
-
-## Project Structure
-
-```
-rate-limiter-project-go/
-├── cmd/
-│   └── server/
-│       └── main.go              # HTTP server entry point
-├── pkg/
-│   ├── ratelimiter/
-│   │   ├── interface.go         # RateLimiter interface
-│   │   ├── fixed_window.go      # Fixed window implementation
-│   │   ├── sliding_window.go    # Sliding window implementation
-│   │   ├── token_bucket.go      # Token bucket implementation
-│   │   └── redis.go             # Redis distributed limiter
-│   └── middleware/
-│       └── ratelimit.go         # HTTP middleware
-├── test/
-│   └── integration/             # Integration tests
-├── examples/                    # Example usage
-├── Dockerfile
-├── docker-compose.yml
-└── README.md
-```
-
-## Installation
-
-### Prerequisites
-
-- Go 1.24.7 or higher (matching `go.mod`)
-- Redis (optional, for distributed rate limiting)
-- Docker & Docker Compose (optional, for containerized deployment)
-
-### Clone the Repository
+Requires Go 1.24.7 or higher.
 
 ```bash
 git clone https://github.com/fadhlillah2/rate-limiter-project-go.git
 cd rate-limiter-project-go
-```
-
-### Install Dependencies
-
-```bash
-go mod download
-```
-
-### Build the Server
-
-```bash
 go build -o rate-limiter-server ./cmd/server
-```
 
-## Quick Start
-
-### Running the Server
-
-#### Basic Usage (In-Memory Rate Limiter)
-
-```bash
-# Default: 10 requests per minute using fixed window algorithm
+# Default: fixed window, 10 requests per minute
 ./rate-limiter-server
 
-# Custom rate limit
-./rate-limiter-server -limit 100 -window 1m -algorithm fixed_window
-
-# Using sliding window algorithm
-./rate-limiter-server -limit 50 -window 1m -algorithm sliding_window
-
-# Using token bucket with burst support
+./rate-limiter-server -limit 50 -window 1m -algorithm sliding_window_log
 ./rate-limiter-server -limit 100 -window 1m -algorithm token_bucket
-```
 
-#### Using Redis for Distributed Rate Limiting
-
-```bash
+# Counts shared through Redis
 ./rate-limiter-server -redis localhost:6379 -limit 100 -window 1m
 ```
-
-#### Command Line Options
 
 | Flag | Description | Default |
 |------|-------------|---------|
 | `-port` | Server port | `8080` |
-| `-algorithm` | Rate limiting algorithm (`fixed_window`, `sliding_window`, `token_bucket`) | `fixed_window` |
+| `-algorithm` | `fixed_window`, `sliding_window_log` or `token_bucket` | `fixed_window` |
 | `-limit` | Request limit per window | `10` |
-| `-window` | Rate limit window size (e.g., `1m`, `1h`) | `1m` |
-| `-redis` | Redis address for distributed rate limiting | `` |
+| `-window` | Window size as a Go duration, such as `1m` or `1h` | `1m` |
+| `-redis` | Redis address; empty means in-memory | empty |
 
-### Testing the API
+With `-redis` set, the server always uses the Redis sliding window and ignores `-algorithm`.
+With `token_bucket`, the server sets the bucket capacity to twice `-limit`.
 
-#### Health Check
-
-```bash
-curl http://localhost:8080/health
-```
-
-#### Test Rate Limiting
+With Docker:
 
 ```bash
-# Make requests to a rate-limited endpoint
-for i in {1..15}; do
-  curl http://localhost:8080/api/public
-  echo ""
-done
+docker build -t rate-limiter .
+docker run -p 8080:8080 rate-limiter
+
+# Server and Redis together
+docker compose up
 ```
 
-You'll see the first 10 requests succeed, and subsequent requests return:
+The image and the compose file both set the limit to 100 requests per minute.
+
+## Endpoints
+
+| Endpoint | Description | Rate limit key |
+|----------|-------------|----------------|
+| `GET /` | Service info | none |
+| `GET /health` | Health check | none |
+| `GET /api/public` | Sample response | client IP |
+| `GET /api/data` | Sample response | client IP |
+| `GET /api/protected` | Sample response | `X-API-Key` header, or client IP if absent |
+| `POST /api/admin/limits` | Set a custom limit for a key | none |
+| `POST /api/admin/reset` | Reset the count for a key | none |
+
+```bash
+curl -i http://localhost:8080/api/public
+
+curl -X POST http://localhost:8080/api/admin/limits \
+  -d '{"key":"user123","limit":50,"window":"1m"}'
+
+curl -X POST http://localhost:8080/api/admin/reset -d '{"key":"user123"}'
+```
+
+Allowed responses carry `X-RateLimit-Limit`, `X-RateLimit-Remaining` and, except with the token
+bucket, `X-RateLimit-Reset` (a Unix timestamp). Rejected requests get status 429, a `Retry-After`
+header in seconds, and this body:
 
 ```json
 {"error":"rate limit exceeded","retry_after":60}
 ```
 
-With HTTP status `429 Too Many Requests` and headers:
-- `X-RateLimit-Limit`: Maximum requests allowed
-- `X-RateLimit-Remaining`: Requests remaining in current window
-- `X-RateLimit-Reset`: Unix timestamp when the limit resets
-- `Retry-After`: Seconds to wait before retrying
+## Using the library
 
-#### API Key Protected Endpoint
-
-```bash
-curl -H "X-API-Key: my-api-key-123" http://localhost:8080/api/protected
-```
-
-#### Admin Endpoints
-
-Set custom rate limit for a specific key:
-
-```bash
-curl -X POST http://localhost:8080/api/admin/limits \
-  -H "Content-Type: application/json" \
-  -d '{"key":"user123","limit":50,"window":"1m"}'
-```
-
-Reset rate limit for a key:
-
-```bash
-curl -X POST http://localhost:8080/api/admin/reset \
-  -H "Content-Type: application/json" \
-  -d '{"key":"user123"}'
-```
-
-## Usage in Your Application
-
-### Basic Usage
-
-```go
-package main
-
-import (
-    "context"
-    "time"
-
-    "github.com/fadhlillah2/rate-limiter-project-go/pkg/ratelimiter"
-)
-
-func main() {
-    // Create a fixed window rate limiter
-    limiter := ratelimiter.NewFixedWindowLimiter(&ratelimiter.Config{
-        DefaultLimit: &ratelimiter.Limit{
-            RequestsPerWindow: 100,
-            WindowSize:        time.Minute,
-        },
-    })
-    defer limiter.Close()
-
-    // Check if request is allowed
-    allowed, err := limiter.Allow(context.Background(), "user123")
-    if err != nil {
-        // Handle error
-    }
-
-    if !allowed {
-        // Request rate limited
-    }
-}
-```
-
-### HTTP Middleware
-
-```go
-package main
-
-import (
-    "net/http"
-    "time"
-
-    "github.com/fadhlillah2/rate-limiter-project-go/pkg/middleware"
-    "github.com/fadhlillah2/rate-limiter-project-go/pkg/ratelimiter"
-)
-
-func main() {
-    // Create rate limiter
-    limiter := ratelimiter.NewFixedWindowLimiter(&ratelimiter.Config{
-        DefaultLimit: &ratelimiter.Limit{
-            RequestsPerWindow: 100,
-            WindowSize:        time.Minute,
-        },
-    })
-    defer limiter.Close()
-
-    // Create middleware
-    rateLimitMiddleware := middleware.New(&middleware.Config{
-        Limiter:      limiter,
-        KeyExtractor: middleware.IPKeyExtractor, // Rate limit by IP
-    })
-
-    // Your handler
-    handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-        w.Write([]byte("Hello, World!"))
-    })
-
-    // Wrap with rate limit middleware
-    http.Handle("/api", rateLimitMiddleware.Handler(handler))
-    http.ListenAndServe(":8080", nil)
-}
-```
-
-### Custom Key Extraction
-
-```go
-// Rate limit by API key
-middleware.New(&middleware.Config{
-    Limiter:      limiter,
-    KeyExtractor: middleware.APIKeyExtractor("X-API-Key"),
-})
-
-// Rate limit by user ID from context
-middleware.New(&middleware.Config{
-    Limiter:      limiter,
-    KeyExtractor: middleware.UserKeyExtractor,
-})
-
-// Composite key (e.g., API + endpoint)
-middleware.New(&middleware.Config{
-    Limiter: limiter,
-    KeyExtractor: middleware.CompositeKeyExtractor(
-        middleware.APIKeyExtractor("X-API-Key"),
-        middleware.PathKeyExtractor,
-    ),
-})
-
-// Custom key extractor
-customExtractor := func(r *http.Request) string {
-    return r.Header.Get("X-Custom-ID")
-}
-
-middleware.New(&middleware.Config{
-    Limiter:      limiter,
-    KeyExtractor: customExtractor,
-})
-```
-
-### Using Different Algorithms
-
-#### Sliding Window Log
-
-```go
-limiter := ratelimiter.NewSlidingWindowLimiter(&ratelimiter.Config{
-    DefaultLimit: &ratelimiter.Limit{
-        RequestsPerWindow: 100,
-        WindowSize:        time.Minute,
-    },
-})
-```
-
-**Advantages:**
-- No boundary issues (vs fixed window)
-- More accurate rate limiting
-- Smooth request distribution
-
-**Trade-offs:**
-- Higher memory usage (stores individual timestamps)
-- Slightly slower than fixed window
-
-#### Token Bucket
+Import `pkg/ratelimiter` and `pkg/middleware` from `github.com/fadhlillah2/rate-limiter-project-go`:
 
 ```go
 limiter := ratelimiter.NewTokenBucketLimiter(&ratelimiter.Config{
-    DefaultLimit: &ratelimiter.Limit{
-        RequestsPerWindow: 100,   // Refill rate
-        WindowSize:        time.Minute,
-        BurstSize:         200,   // Bucket capacity
-    },
+	DefaultLimit: &ratelimiter.Limit{
+		RequestsPerWindow: 100, // refill rate
+		WindowSize:        time.Minute,
+		BurstSize:         200, // bucket capacity
+	},
 })
-```
-
-**Advantages:**
-- Handles burst traffic well
-- Smooth rate limiting
-- Tokens refill continuously
-
-**Use Cases:**
-- APIs with bursty traffic patterns
-- Services needing flexible burst handling
-
-### Redis Distributed Rate Limiter
-
-```go
-redisConfig := &ratelimiter.RedisConfig{
-    Addresses: []string{"localhost:6379"},
-    Password:  "",
-    DB:        0,
-    PoolSize:  10,
-}
-
-config := &ratelimiter.Config{
-    DefaultLimit: &ratelimiter.Limit{
-        RequestsPerWindow: 1000,
-        WindowSize:        time.Minute,
-    },
-}
-
-limiter, err := ratelimiter.NewRedisLimiter(redisConfig, config)
-if err != nil {
-    log.Fatal(err)
-}
 defer limiter.Close()
+
+limit := middleware.New(&middleware.Config{
+	Limiter:      limiter,
+	KeyExtractor: middleware.APIKeyExtractor("X-API-Key"),
+})
+
+hello := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	w.Write([]byte("Hello, World!"))
+})
+http.Handle("/api", limit.Handler(hello))
+http.ListenAndServe(":8080", nil)
 ```
 
-**Redis key isolation and upgrade:** `RedisConfig.KeyPrefix` is a logical namespace;
-an empty value and the explicit value `ratelimit:` select the same default namespace.
-Physical keys use `ratelimit-v2:<hex(namespace)>:<hex(logical-key)>:sliding`
-or the same stem followed by `fixed:<window-index>`. Encoding separates arbitrary
-prefixes and logical keys, including colons and Redis glob characters. `Reset`
-clears both algorithms only within that exact logical namespace.
+`NewFixedWindowLimiter` and `NewSlidingWindowLimiter` take the same config. `NewRedisLimiter`
+also takes a `RedisConfig`. Outside HTTP, call `Allow(ctx, key)` or `AllowN(ctx, key, n)`.
 
-This changes the Redis storage format: existing `ratelimit:` counters are not read,
-modified, or migrated. Existing expiring counters expire naturally; new counters
-start with fresh quota. Coordinate the upgrade across all instances: mixed old/new
-versions maintain independent quotas and must not be used as one shared limiter.
-If the existing allowance must remain enforced through cutover, stop old-version
-traffic and wait for its counters' TTLs before accepting traffic with new counters.
-The public Go API is unchanged; tools reading physical Redis keys must adopt the
-new format. No live Redis migration is performed by this repository change.
+A key extractor is any `func(*http.Request) string`. The middleware package provides extractors
+for IP, API key, path, and user ID from the request context, and `CompositeKeyExtractor` to
+combine them. `Config.OnLimit` replaces the default 429 response.
 
-**Benefits:**
-- Shared rate limits across multiple instances
-- Atomic operations via Lua scripts
-- Persistent rate limit state
+Runnable programs are in [examples](examples/README.md).
 
-## Rate Limiting Algorithms Explained
+## Design
 
-### 1. Fixed Window
+All limiters implement the `RateLimiter` interface in `pkg/ratelimiter/interface.go`, so the
+middleware does not depend on a particular algorithm.
 
-**How it works:**
-- Divides time into fixed windows (e.g., each minute)
-- Counts requests in current window
-- Resets counter when window expires
+| Algorithm | State per key | Behavior |
+|-----------|---------------|----------|
+| Fixed window | One counter | Can admit up to twice the limit around a window boundary |
+| Sliding window log | One timestamp per allowed request | No boundary effect, more memory |
+| Token bucket | Token count and last refill time | Refills continuously, allows bursts up to capacity |
 
-**Pros:**
-- Simple and memory efficient
-- Fast performance
+- The in-memory limiters keep keys in a `sync.Map` with a mutex per key.
+- The Redis limiter does its check and update in one Lua script, so concurrent instances cannot
+  both take the last slot. It uses a sliding window log in a sorted set. A fixed window variant
+  is available through `AllowWithFixedWindow`.
+- Redis keys have the form `ratelimit-v2:<hex(namespace)>:<hex(key)>:`, followed by `sliding` or
+  `fixed:<window-index>`. Hex encoding keeps colons and glob characters in a key from matching
+  another key during `Reset`. `RedisConfig.KeyPrefix` sets the namespace.
+- Counters in the older `ratelimit:` format are neither read nor migrated. Old and new versions
+  running side by side enforce separate quotas.
 
-**Cons:**
-- Boundary issue: Can allow 2x requests at window boundaries
-
-**Best for:**
-- Simple use cases
-- When memory efficiency is important
-
-### 2. Sliding Window Log
-
-**How it works:**
-- Stores timestamp of each request
-- Removes timestamps older than the window
-- Counts remaining timestamps
-
-**Pros:**
-- Accurate rate limiting
-- No boundary issues
-- Smooth distribution
-
-**Cons:**
-- Higher memory usage
-- Slightly slower
-
-**Best for:**
-- When accuracy is critical
-- Preventing burst attacks
-
-### 3. Token Bucket
-
-**How it works:**
-- Bucket holds tokens
-- Tokens refill at constant rate
-- Each request consumes a token
-- Allows bursts up to bucket capacity
-
-**Pros:**
-- Handles bursts gracefully
-- Smooth rate limiting
-- Flexible configuration
-
-**Cons:**
-- More complex
-- Requires tuning (refill rate + bucket size)
-
-**Best for:**
-- APIs with burst traffic
-- Services needing traffic smoothing
-
-## Docker Deployment
-
-### Using Docker
+## Tests
 
 ```bash
-# Build image
-docker build -t rate-limiter .
-
-# Run container (in-memory)
-docker run -p 8080:8080 rate-limiter
-
-# Run with custom settings
-docker run -p 8080:8080 rate-limiter \
-  -limit 200 -window 1m -algorithm token_bucket
-```
-
-### Using Docker Compose
-
-```bash
-# Start all services (app + Redis)
-docker-compose up
-
-# Run in background
-docker-compose up -d
-
-# View logs
-docker-compose logs -f
-
-# Stop services
-docker-compose down
-```
-
-The docker-compose setup includes:
-- Rate limiter service
-- Redis instance
-- Automatic distributed rate limiting
-
-## Running Tests
-
-### Local verification
-
-Verified on 16 September 2026 with Go 1.24.7, Linux amd64, against commit `543b62b38ebb5413155c5157a5c006a362e17d68` plus the local fixes in this working tree. All commands below passed with locked dependencies; the race detector reported no races in these tests.
-
-```bash
-export GOTOOLCHAIN=local GOFLAGS=-mod=readonly
-go mod download
-go mod verify
-export GOPROXY=off
-go test -count=1 -timeout=120s ./...
-go test -race -count=1 -timeout=120s ./...
-go test -count=1 -timeout=120s -coverprofile=coverage.out ./...
-go tool cover -func=coverage.out
-go test -count=1 -timeout=30s -v -run '^TestIntegration_RateLimitEnforcement$' ./test/integration
-```
-
-Statement coverage: `pkg/ratelimiter` **86.1%**, `pkg/middleware` **74.4%**, whole profile **51.2%**. The server and example executables compile but have **0%** coverage. Integration tests report no statements of their own. The HTTP demonstration logged five responses of 200, then 429 with `Retry-After: 1`.
-
-Redis checks use miniredis, not a deployed Redis cluster. This verifies the tested behavior, not production performance or complete correctness. At that verification, `RedisConfig.KeyPrefix` was not applied and `Reset` could also match sibling keys; the subsequent namespace-isolation change above addresses these issues with regression tests. Redis sliding-window `ResetAt` retains its existing `now + window` behavior and is outside that change's scope.
-
-`.github/workflows/ci.yml` runs the same checks on pushes and pull requests. On 17 September 2026 (WIB), [GitHub Actions run 35127882994](https://github.com/fadhlillah2/rate-limiter-project-go/actions/runs/35127882994) passed on published commit `cb4bced819d2b1ece7c7662a908844586acf6fc1`, including dependency verification, tests, race checks, coverage and the HTTP demonstration. Its coverage figures match the dated local results above.
-
-### Namespace-isolation verification — 17 September 2026 (WIB)
-
-Local tests of commit `326778b7ff5b8c96a1801047115b149a205668ac` plus the
-namespace-isolation patch passed with Go 1.24.7, Linux amd64, and cached locked
-dependencies (`GOTOOLCHAIN=local GOFLAGS=-mod=readonly GOPROXY=off`). An isolated
-source copy passed `go test -count=1 -timeout=120s ./...`, the same command with
-`-race`, and the same command with `-coverprofile=coverage.out`; `go tool cover
--func=coverage.out` reported **51.4%** overall. Package coverage was **86.2%** for
-`pkg/ratelimiter` and **74.4%** for `pkg/middleware`; server/examples remained **0%**.
-
-The miniredis regressions failed against the preceding implementation and passed
-with the patch: separate configured namespaces, exact reset for sibling/glob keys,
-numeric-suffix separation across algorithms, and untouched legacy keys. These are
-local working-tree results, not a remote CI run of this patch. They do not verify
-a deployed Redis cluster, throughput, or production migration. The published CI
-link above remains evidence for its original commit only.
-
-### Unit Tests
-
-```bash
-# Run all tests
 go test ./...
-
-# Run tests with coverage
-go test -cover ./...
-
-# Generate coverage report
-go test -coverprofile=coverage.out ./...
-go tool cover -html=coverage.out
-
-# Run specific package tests
-go test ./pkg/ratelimiter/...
-go test ./pkg/middleware/...
-```
-
-### Integration Tests
-
-```bash
-go test ./test/integration/...
-```
-
-### Benchmark Tests
-
-```bash
+go test -race ./...
 go test -bench=. ./pkg/ratelimiter/...
 ```
 
-## Design Decisions
+Redis tests run against miniredis, so no Redis server is needed. CI runs the tests, the race
+detector, and a coverage report on pushes and pull requests.
 
-### 1. Interface-Based Design
+## Limitations
 
-Used Go interfaces to allow easy swapping of rate limiting algorithms without changing application code. This follows the Strategy pattern.
-
-### 2. In-Memory vs. Distributed
-
-Provided both implementations:
-- **In-memory**: Fast, low latency, suitable for single instance
-- **Redis**: Distributed, suitable for multi-instance deployments
-
-### 3. Thread Safety
-
-All implementations use Go's `sync.Map` and `sync.Mutex` to ensure thread-safe concurrent operations.
-
-### 4. Middleware Pattern
-
-HTTP middleware allows easy integration into existing web services without invasive code changes.
-
-### 5. Lua Scripts for Redis
-
-Used Lua scripts for atomic Redis operations, ensuring consistency in distributed environments.
-
-### 6. External Dependencies
-
-**Minimal Dependencies Philosophy**: Core rate limiting algorithms use only Go's standard library for maximum portability and minimal attack surface.
-
-**External Libraries Used**:
-
-1. **`github.com/redis/go-redis/v9`** (Production)
-   - **Purpose**: Official Redis client for Go
-   - **Why**: Most mature and well-maintained Redis client, supports both single instance and cluster modes
-   - **Usage**: Distributed rate limiting across multiple instances
-   - **Alternatives considered**: go-redis/redis (v8) - chose v9 for better performance and features
-
-2. **`github.com/alicebob/miniredis/v2`** (Testing only)
-   - **Purpose**: Pure Go in-memory Redis mock
-   - **Why**: Enables Redis functionality testing without requiring actual Redis infrastructure
-   - **Usage**: Unit tests for Redis-based rate limiter
-   - **Alternatives considered**: Real Redis in CI - chose miniredis for faster tests and no external dependencies
-
-**Design Trade-offs**:
-- Chose official libraries over custom implementations for Redis protocol (reliability over control)
-- Used established testing libraries to ensure test reliability
-- All core algorithms remain dependency-free for easy auditing and portability
-
-## Assumptions & Limitations
-
-### Assumptions
-
-1. **Clock Synchronization**: Distributed setups assume synchronized clocks across instances
-2. **Redis Availability**: Redis-based limiter requires Redis to be available and responsive
-3. **Request Distribution**: Assumes relatively even distribution of requests over time
-4. **Key Uniqueness**: Rate limit keys must be unique and properly identify the entity being limited
-
-### Limitations
-
-1. **Memory Usage**: Sliding window algorithm uses more memory due to storing individual timestamps
-2. **Clock Drift**: Token bucket algorithm may be affected by system clock adjustments
-3. **Redis Dependency**: Distributed limiter requires Redis infrastructure
-4. **No Persistence**: In-memory limiters lose state on restart
-5. **Cleanup**: Sliding window limiter runs periodic cleanup which may impact performance
-
-### Future Improvements
-
-1. **Additional Algorithms**
-   - Sliding window counter (hybrid approach)
-   - Leaky bucket algorithm
-   - Adaptive rate limiting
-
-2. **Enhanced Features**
-   - Rate limit warming (gradually increasing limits)
-   - Dynamic limit adjustment based on load
-   - Rate limit analytics and reporting
-   - WebSocket support
-
-3. **Performance**
-   - Better memory management
-   - Lazy cleanup strategies
-   - Connection pooling optimizations
-
-4. **Observability**
-   - Prometheus metrics
-   - Distributed tracing
-   - Rate limit events streaming
-
-## Performance
-
-### Benchmarks
-
-Historical approximate figures from the original README, described as Intel i7 / 16GB RAM. No supporting benchmark log is included, and these figures were **not revalidated** by the local verification above:
-
-| Algorithm | Requests/sec | Memory/10K keys |
-|-----------|-------------|-----------------|
-| Fixed Window | ~500,000 | ~2 MB |
-| Sliding Window | ~200,000 | ~15 MB |
-| Token Bucket | ~400,000 | ~3 MB |
-| Redis (local) | ~50,000 | N/A |
-
-*Actual performance may vary based on hardware, configuration, and load patterns.*
-
-## Contributing
-
-Contributions are welcome! Please:
-
-1. Fork the repository
-2. Create a feature branch
-3. Add tests for new functionality
-4. Ensure all tests pass
-5. Submit a pull request
+- The admin endpoints have no authentication, and `/api/protected` accepts any API key value.
+- The IP extractor trusts `X-Forwarded-For` and `X-Real-IP`. Without a proxy that overwrites
+  them, a client can change its key at will.
+- If the limiter returns an error, for example when Redis is unreachable, the middleware
+  responds with 500 instead of letting the request through.
+- Limits set with `SetLimit` or the admin endpoint live in process memory, even with Redis, so
+  each instance needs them set separately.
+- The Redis limiter uses each instance's own clock and assumes the clocks are synchronized.
+- In-memory state is lost on restart. The fixed window and token bucket limiters do not evict
+  idle keys.
 
 ## License
 
-MIT License - see LICENSE file for details
-
-## Contact
-
-For questions or support, contact: fadhlillah949699@gmail.com
+MIT License.
 
 ## Acknowledgments
 
 - Inspired by various rate limiting implementations and algorithms
 - Built as part of DoitPay backend take-home assessment
 - Thanks to the Go community for excellent tooling and libraries
-
----
-
-Need something like this built for your product? See [services & proven outcomes](https://fadhlillah2.github.io/Bio/#services) · WhatsApp: [wa.me/6285157043131](https://wa.me/6285157043131)
